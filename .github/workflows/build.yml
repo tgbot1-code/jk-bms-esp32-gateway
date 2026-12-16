@@ -1,0 +1,66 @@
+name: Build Firmware & Web Installer
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO & Esptool
+        run: pip install platformio esptool
+      - name: Build ESP32 Firmware
+        run: pio run
+      - name: Merge Binary & Create Web Page
+        run: |
+          mkdir -p site
+          esptool.py --chip esp32 merge_bin -o site/firmware.bin --flash_mode dio --flash_size 4MB \
+            0x1000 .pio/build/esp32dev/bootloader.bin \
+            0x8000 .pio/build/esp32dev/partitions.bin \
+            0x10000 .pio/build/esp32dev/firmware.bin
+          cat << 'HTML' > site/manifest.json
+          {
+            "name": "JK BMS Cloud Gateway",
+            "version": "1.0.0",
+            "builds": [{ "chipFamily": "ESP32", "parts": [{ "path": "firmware.bin", "offset": 0 }] }]
+          }
+          HTML
+          cat << 'HTML' > site/index.html
+          <!DOCTYPE html>
+          <html lang="ru">
+          <head>
+            <meta charset="utf-8"/>
+            <meta name="viewport" content="width=device-width, initial-scale=1"/>
+            <title>JK BMS Cloud Gateway — Прошивка</title>
+            <script type="module" src="https://unpkg.com"></script>
+            <style>
+              body { font-family: -apple-system, sans-serif; background: #0d1117; color: #c9d1d9; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+              .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 32px; max-width: 440px; text-align: center; }
+              h1 { color: #f0f6fc; font-size: 22px; margin-top: 0; }
+              p { line-height: 1.5; font-size: 14px; color: #8b949e; }
+              esp-web-install-button { margin-top: 20px; display: inline-block; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>🔋 JK BMS Cloud Gateway</h1>
+              <p>Подключите плату ESP32 по USB к компьютеру (Google Chrome / Edge), нажмите кнопку ниже и выберите порт устройства.</p>
+              <p>После прошивки подключитесь со смартфона к Wi-Fi сети <b>JK-BMS-Setup</b> для ввода пароля и кода привязки из Telegram-бота.</p>
+              <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+            </div>
+          </body>
+          </html>
+          HTML
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
