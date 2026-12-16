@@ -137,9 +137,8 @@ bool connectBms() {
   String target = cfg_mac.length() ? cfg_mac : bestMac;
   if (!target.length()) return false;
   if (!pClient) pClient = NimBLEDevice::createClient();
-  if (!pClient->isConnected()) {
-    if (!pClient->connect(NimBLEAddress(target.c_str()))) return false;
-  }
+  if (pClient->isConnected() && pChr != nullptr) return true;
+  if (!pClient->connect(NimBLEAddress(target.c_str()))) return false;
   NimBLERemoteService* svc = pClient->getService(NimBLEUUID((uint16_t)0xFFE0));
   if (!svc) return false;
   pChr = svc->getCharacteristic(NimBLEUUID((uint16_t)0xFFE1));
@@ -212,9 +211,11 @@ void loop() {
     btnDownMs = 0;
   }
 
-  if (millis() - lastPollMs > 2500) {
+  if (millis() - lastPollMs > 3000) {
     lastPollMs = millis();
-    if (connectBms()) sendJkCmd(0x96);
+    if (connectBms() && (millis() - bms.lastMs > 10000)) {
+      sendJkCmd(0x96);
+    }
   }
 
   if (bms.valid && (millis() - bms.lastMs < 30000) && (millis() - lastSendMs > 5000) && cfg_code.length() > 0) {
