@@ -4,13 +4,14 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>JK BMS Cloud Gateway — Прошивка</title>
-  <script type="module" src="https://unpkg.com"></script>
+  <script type="module" src="https://jsdelivr.net"></script>
   <style>
     body { font-family: -apple-system, sans-serif; background: #0d1117; color: #c9d1d9; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
     .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 32px; max-width: 440px; text-align: center; }
     h1 { color: #f0f6fc; font-size: 22px; margin-top: 0; }
     p { line-height: 1.5; font-size: 14px; color: #8b949e; }
-    esp-web-install-button { margin-top: 20px; display: inline-block; }
+    .btn { margin-top: 20px; background: #238636; color: #fff; border: none; padding: 12px 24px; font-size: 16px; font-weight: 600; border-radius: 8px; cursor: pointer; }
+    .btn:hover { background: #2ea043; }
   </style>
 </head>
 <body>
@@ -18,7 +19,10 @@
     <h1>🔋 JK BMS Cloud Gateway</h1>
     <p>Подключите плату ESP32 по USB к компьютеру (Google Chrome / Edge), нажмите кнопку ниже и выберите порт устройства.</p>
     <p>После прошивки подключитесь со смартфона к Wi-Fi сети <b>JK-BMS-Setup</b> для ввода пароля и кода привязки из Telegram-бота.</p>
-    <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+    <esp-web-install-button manifest="./manifest.json">
+      <button slot="activate" class="btn">⚡ Установить прошивку</button>
+      <span slot="unsupported">⚠️ Ваш браузер не поддерживает Web Serial. Откройте страницу в Google Chrome или Edge.</span>
+    </esp-web-install-button>
   </div>
 </body>
 </html>
