@@ -284,7 +284,6 @@ void setup() {
     ESP.restart();
   }
 
-  WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
 
   String newCode = String(p_code.getValue());
