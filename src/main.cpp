@@ -216,28 +216,33 @@ bool connectBms() {
     if (!target.length()) return false;
   }
 
+  if (pClient && (!bleConnected || !pClient->isConnected() || pChr == nullptr)) {
+    pChr = nullptr;
+    bleConnected = false;
+    NimBLEDevice::deleteClient(pClient);
+    pClient = nullptr;
+  }
+
   if (!pClient) {
     pClient = NimBLEDevice::createClient();
     pClient->setClientCallbacks(new ClientCallbacks(), false);
-    pClient->setConnectTimeout(5);
   }
 
   if (bleConnected && pClient->isConnected() && pChr != nullptr) return true;
 
-  pChr = nullptr;
-  if (pClient->isConnected()) pClient->disconnect();
-
   logDebug("[BLE] Connecting to " + target);
   if (!pClient->connect(NimBLEAddress(target.c_str()))) {
     logDebug("[BLE] Connect failed");
+    NimBLEDevice::deleteClient(pClient);
+    pClient = nullptr;
     return false;
   }
 
   NimBLERemoteService* svc = pClient->getService(NimBLEUUID((uint16_t)0xFFE0));
-  if (!svc) { pClient->disconnect(); return false; }
+  if (!svc) { NimBLEDevice::deleteClient(pClient); pClient = nullptr; return false; }
 
   pChr = svc->getCharacteristic(NimBLEUUID((uint16_t)0xFFE1));
-  if (!pChr) { pClient->disconnect(); return false; }
+  if (!pChr) { NimBLEDevice::deleteClient(pClient); pClient = nullptr; return false; }
 
   if (pChr->canNotify()) pChr->subscribe(true, notifyCb);
   delay(150);
@@ -305,7 +310,7 @@ void setup() {
   logDebug("[SYS] Setup complete, IP: " + WiFi.localIP().toString());
 }
 
-unsigned long lastSendMs = 0, lastPollMs = 0, btnDownMs = 0, wifiDownMs = 0;
+unsigned long lastSendMs = 0, lastHbMs = 0, lastPollMs = 0, btnDownMs = 0, wifiDownMs = 0;
 int httpFailStreak = 0;
 
 void loop() {
@@ -404,6 +409,57 @@ void loop() {
           if (httpFailStreak == 10) {
             WiFi.reconnect();
           }
+        }
+        http.end();
+      }
+      client.stop();
+    }
+  }
+
+  // Авто-сброс радиомодуля при отсутствии данных от BMS > 5 минут (300 сек)
+  if (millis() > 300000 && (millis() - bms.lastMs > 300000)) {
+    logDebug("[BLE] No BMS frames > 5m, restarting...");
+    delay(100);
+    ESP.restart();
+  }
+
+  // Аварийный Heartbeat раз в 30 сек, если от BMS нет пакетов > 30 сек (но Wi-Fi работает)
+  if ((!bms.valid || (millis() - bms.lastMs >= 30000)) && (millis() > 30000) && (millis() - lastHbMs > 30000) && cfg_code.length() > 0) {
+    lastHbMs = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFiClientSecure client;
+      client.setInsecure();
+      client.setTimeout(5);
+      HTTPClient http;
+      http.setTimeout(5000);
+      http.setReuse(false);
+
+      if (http.begin(client, cfg_api + "/api/v1/telemetry")) {
+        http.addHeader("Content-Type", "application/json");
+        JsonDocument doc;
+        doc["device_code"] = cfg_code;
+        doc["offline_bms"] = true;
+
+        JsonObject dbg = doc["dbg"].to<JsonObject>();
+        dbg["up"] = millis() / 1000;
+        dbg["heap"] = ESP.getFreeHeap();
+        dbg["w_rssi"] = WiFi.RSSI();
+        dbg["b_rssi"] = (bleConnected && pClient) ? pClient->getRssi() : 0;
+        dbg["rst"] = getResetReasonStr();
+
+        if (strlen(rtcLogBuf) > 0) {
+          doc["live_log"] = String(rtcLogBuf);
+        }
+        if (rtcHasCrashLog && strlen(rtcLogBuf) > 0) {
+          doc["crash_log"] = String(rtcLogBuf);
+        }
+
+        String body;
+        serializeJson(doc, body);
+        int code = http.POST(body);
+        if (code == 200 && rtcHasCrashLog) {
+          rtcHasCrashLog = false;
+          memset(rtcLogBuf, 0, sizeof(rtcLogBuf));
         }
         http.end();
       }
