@@ -6,9 +6,17 @@
 #include <WiFiManager.h>
 #include <NimBLEDevice.h>
 #include <ArduinoJson.h>
+#include <esp_task_wdt.h>
+#include <rom/rtc.h>
 
 #define BOOT_BTN 0
 #define DEFAULT_API "https://railway.app"
+#define WDT_TIMEOUT_SEC 60
+
+// --- RTC-память для сохранения логов при Watchdog / Panic / Restart ---
+RTC_NOINIT_ATTR char rtcLogBuf[1024];
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR bool rtcHasCrashLog;
 
 Preferences prefs;
 String cfg_code = "";
@@ -24,33 +32,6 @@ std::vector<FoundBms> scannedBms;
 String bestMac = "";
 int bestRssi = -999;
 
-class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
-  void onResult(NimBLEAdvertisedDevice* dev) override {
-    String name = dev->haveName() ? String(dev->getName().c_str()) : "";
-    String mac = String(dev->getAddress().toString().c_str());
-    mac.toUpperCase();
-    bool isJk = dev->isAdvertisingService(NimBLEUUID((uint16_t)0xFFE0)) ||
-                mac.startsWith("C8:47:8C") || name.indexOf("JK") >= 0;
-    if (isJk) {
-      int rssi = dev->getRSSI();
-      for (auto& b : scannedBms) {
-        if (b.mac == mac) { b.rssi = rssi; return; }
-      }
-      scannedBms.push_back({mac, name.length() ? name : "JK-BMS", rssi});
-      if (rssi > bestRssi) { bestRssi = rssi; bestMac = mac; }
-    }
-  }
-};
-
-void scanBmsBeforePortal() {
-  NimBLEDevice::init("");
-  NimBLEScan* pScan = NimBLEDevice::getScan();
-  pScan->setAdvertisedDeviceCallbacks(new ScanCallbacks(), false);
-  pScan->setActiveScan(true);
-  pScan->start(5, false);
-  pScan->clearResults();
-}
-
 struct BmsData {
   bool valid = false;
   unsigned long lastMs = 0;
@@ -64,6 +45,93 @@ uint8_t frameBuf[360];
 size_t frameLen = 0;
 NimBLEClient* pClient = nullptr;
 NimBLERemoteCharacteristic* pChr = nullptr;
+volatile bool bleConnected = false;
+
+// --- Логирование в Serial + RTC кольцевой буфер ---
+String getResetReasonStr() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "POWERON";
+    case ESP_RST_EXT:      return "EXT_PIN";
+    case ESP_RST_SW:       return "SW_RESTART";
+    case ESP_RST_PANIC:    return "CRASH_PANIC";
+    case ESP_RST_INT_WDT:  return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT:      return "OTHER_WDT";
+    case ESP_RST_BROWNOUT: return "BROWNOUT_LOW_5V";
+    default:               return "UNKNOWN";
+  }
+}
+
+void logDebug(const String& msg) {
+  Serial.println(msg);
+  String line = "[" + String(millis() / 1000) + "s] " + msg + "\n";
+  size_t curLen = strlen(rtcLogBuf);
+  size_t addLen = line.length();
+  if (addLen >= sizeof(rtcLogBuf)) return;
+
+  if (curLen + addLen >= sizeof(rtcLogBuf) - 1) {
+    size_t shift = (curLen + addLen) - (sizeof(rtcLogBuf) - 1) + 128;
+    if (shift > curLen) shift = curLen;
+    memmove(rtcLogBuf, rtcLogBuf + shift, curLen - shift + 1);
+    curLen = strlen(rtcLogBuf);
+  }
+  strcat(rtcLogBuf, line.c_str());
+}
+
+void initRtcLog() {
+  if (rtcMagic != 0xDEADBEEF) {
+    memset(rtcLogBuf, 0, sizeof(rtcLogBuf));
+    rtcMagic = 0xDEADBEEF;
+    rtcHasCrashLog = false;
+  } else {
+    esp_reset_reason_t r = esp_reset_reason();
+    if (r != ESP_RST_POWERON && r != ESP_RST_EXT) {
+      rtcHasCrashLog = true;
+    }
+  }
+  logDebug("[BOOT] Reason: " + getResetReasonStr());
+}
+
+class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice* dev) override {
+    String name = dev->haveName() ? String(dev->getName().c_str()) : "";
+    String mac = String(dev->getAddress().toString().c_str());
+    mac.toUpperCase();
+    bool isJk = dev->isAdvertisingService(NimBLEUUID((uint16_t)0xFFE0)) ||
+                mac.startsWith("C8:47:8C") || name.indexOf("JK") >= 0;
+    if (isJk) {
+      int rssi = dev->getRSSI();
+      bool exists = false;
+      for (auto& b : scannedBms) {
+        if (b.mac == mac) { b.rssi = rssi; exists = true; break; }
+      }
+      if (!exists) scannedBms.push_back({mac, name.length() ? name : "JK-BMS", rssi});
+      if (rssi > bestRssi) { bestRssi = rssi; bestMac = mac; }
+    }
+  }
+};
+
+class ClientCallbacks : public NimBLEClientCallbacks {
+  void onConnect(NimBLEClient* client) override {
+    bleConnected = true;
+    logDebug("[BLE] Connected");
+  }
+  void onDisconnect(NimBLEClient* client) override {
+    bleConnected = false;
+    pChr = nullptr;
+    frameLen = 0;
+    logDebug("[BLE] Disconnected");
+  }
+};
+
+void scanBms(int durationSec) {
+  logDebug("[BLE] Scanning...");
+  NimBLEScan* pScan = NimBLEDevice::getScan();
+  pScan->setAdvertisedDeviceCallbacks(new ScanCallbacks(), false);
+  pScan->setActiveScan(true);
+  pScan->start(durationSec, false);
+  pScan->clearResults();
+}
 
 uint8_t jkCrc(const uint8_t* data, size_t len) {
   uint8_t crc = 0;
@@ -72,7 +140,7 @@ uint8_t jkCrc(const uint8_t* data, size_t len) {
 }
 
 void sendJkCmd(uint8_t cmd) {
-  if (!pChr) return;
+  if (!bleConnected || !pChr) return;
   uint8_t pkt[20] = {0xAA, 0x55, 0x90, 0xEB, cmd, 0x00};
   pkt[19] = jkCrc(pkt, 19);
   pChr->writeValue(pkt, 20, false);
@@ -130,20 +198,49 @@ void notifyCb(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool i
       parseJkFrame(frameBuf, frameLen);
       frameLen = 0;
     }
+  } else {
+    frameLen = 0;
   }
 }
 
+unsigned long lastScanMs = 0;
+
 bool connectBms() {
   String target = cfg_mac.length() ? cfg_mac : bestMac;
-  if (!target.length()) return false;
-  if (!pClient) pClient = NimBLEDevice::createClient();
-  if (pClient->isConnected() && pChr != nullptr) return true;
-  if (!pClient->connect(NimBLEAddress(target.c_str()))) return false;
+  if (!target.length()) {
+    if (millis() - lastScanMs > 20000) {
+      lastScanMs = millis();
+      scanBms(4);
+      target = bestMac;
+    }
+    if (!target.length()) return false;
+  }
+
+  if (!pClient) {
+    pClient = NimBLEDevice::createClient();
+    pClient->setClientCallbacks(new ClientCallbacks(), false);
+    pClient->setConnectTimeout(5);
+  }
+
+  if (bleConnected && pClient->isConnected() && pChr != nullptr) return true;
+
+  pChr = nullptr;
+  if (pClient->isConnected()) pClient->disconnect();
+
+  logDebug("[BLE] Connecting to " + target);
+  if (!pClient->connect(NimBLEAddress(target.c_str()))) {
+    logDebug("[BLE] Connect failed");
+    return false;
+  }
+
   NimBLERemoteService* svc = pClient->getService(NimBLEUUID((uint16_t)0xFFE0));
-  if (!svc) return false;
+  if (!svc) { pClient->disconnect(); return false; }
+
   pChr = svc->getCharacteristic(NimBLEUUID((uint16_t)0xFFE1));
-  if (!pChr) return false;
+  if (!pChr) { pClient->disconnect(); return false; }
+
   if (pChr->canNotify()) pChr->subscribe(true, notifyCb);
+  delay(150);
   sendJkCmd(0x97);
   delay(300);
   sendJkCmd(0x96);
@@ -152,13 +249,17 @@ bool connectBms() {
 
 void setup() {
   Serial.begin(115200);
+  initRtcLog();
+
   pinMode(BOOT_BTN, INPUT_PULLUP);
   prefs.begin("jkbms", false);
   cfg_code = prefs.getString("code", "");
   cfg_api = prefs.getString("api", DEFAULT_API);
   cfg_mac = prefs.getString("mac", "");
 
-  scanBmsBeforePortal();
+  NimBLEDevice::init("");
+  scanBms(5);
+  lastScanMs = millis();
 
   WiFiManager wm;
   WiFiManagerParameter p_code("code", "Код привязки из бота (JK-XXXX-XX)", cfg_code.c_str(), 16);
@@ -179,8 +280,12 @@ void setup() {
   wm.setConfigPortalTimeout(180);
 
   if (!wm.autoConnect("JK-BMS-Setup")) {
+    logDebug("[WiFi] Portal timeout, restarting");
     ESP.restart();
   }
+
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
 
   String newCode = String(p_code.getValue());
   newCode.trim(); newCode.toUpperCase();
@@ -188,17 +293,26 @@ void setup() {
 
   String newApi = String(p_api.getValue());
   newApi.trim();
+  if (newApi.endsWith("/")) newApi.remove(newApi.length() - 1);
   if (newApi.startsWith("http")) { cfg_api = newApi; prefs.putString("api", cfg_api); }
 
   if (wm.server && wm.server->hasArg("bms_sel")) {
     cfg_mac = wm.server->arg("bms_sel");
     prefs.putString("mac", cfg_mac);
   }
+
+  esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+  esp_task_wdt_add(NULL);
+  logDebug("[SYS] Setup complete, IP: " + WiFi.localIP().toString());
 }
 
-unsigned long lastSendMs = 0, lastPollMs = 0, btnDownMs = 0;
+unsigned long lastSendMs = 0, lastPollMs = 0, btnDownMs = 0, wifiDownMs = 0;
+int httpFailStreak = 0;
 
 void loop() {
+  esp_task_wdt_reset();
+
+  // Сброс настроек по удержанию BOOT > 5 сек
   if (digitalRead(BOOT_BTN) == LOW) {
     if (btnDownMs == 0) btnDownMs = millis();
     else if (millis() - btnDownMs > 5000) {
@@ -211,19 +325,40 @@ void loop() {
     btnDownMs = 0;
   }
 
-  if (millis() - lastPollMs > 3000) {
+  // Мягкий контроль и восстановление Wi-Fi (без затирания настроек)
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiDownMs == 0) {
+      wifiDownMs = millis();
+      logDebug("[WiFi] Disconnected");
+    }
+    if (millis() - wifiDownMs > 15000) {
+      logDebug("[WiFi] Reconnecting...");
+      WiFi.reconnect();
+      wifiDownMs = millis();
+    }
+  } else {
+    wifiDownMs = 0;
+  }
+
+  // Опрос и поддержание связи с JK BMS
+  if (millis() - lastPollMs > 4000) {
     lastPollMs = millis();
     if (connectBms() && (millis() - bms.lastMs > 10000)) {
       sendJkCmd(0x96);
     }
   }
 
+  // Отправка телеметрии + диагностический блок
   if (bms.valid && (millis() - bms.lastMs < 30000) && (millis() - lastSendMs > 5000) && cfg_code.length() > 0) {
     lastSendMs = millis();
     if (WiFi.status() == WL_CONNECTED) {
       WiFiClientSecure client;
       client.setInsecure();
+      client.setTimeout(5);
       HTTPClient http;
+      http.setTimeout(5000);
+      http.setReuse(false);
+
       if (http.begin(client, cfg_api + "/api/v1/telemetry")) {
         http.addHeader("Content-Type", "application/json");
         JsonDocument doc;
@@ -241,11 +376,46 @@ void loop() {
         doc["t1"] = round(bms.t1 * 10) / 10.0;
         doc["t2"] = round(bms.t2 * 10) / 10.0;
         doc["err"] = bms.err;
+
+        JsonObject dbg = doc["dbg"].to<JsonObject>();
+        dbg["up"] = millis() / 1000;
+        dbg["heap"] = ESP.getFreeHeap();
+        dbg["w_rssi"] = WiFi.RSSI();
+        dbg["b_rssi"] = (bleConnected && pClient) ? pClient->getRssi() : 0;
+        dbg["rst"] = getResetReasonStr();
+
+        if (rtcHasCrashLog && strlen(rtcLogBuf) > 0) {
+          doc["crash_log"] = String(rtcLogBuf);
+        }
+
         String body;
         serializeJson(doc, body);
-        http.POST(body);
+        int code = http.POST(body);
+
+        if (code == 200) {
+          httpFailStreak = 0;
+          if (rtcHasCrashLog) {
+            rtcHasCrashLog = false;
+            memset(rtcLogBuf, 0, sizeof(rtcLogBuf));
+            Serial.println("[DBG] Crash log delivered & cleared");
+          }
+        } else {
+          httpFailStreak++;
+          logDebug("[HTTP] Fail code: " + String(code) + " (streak: " + String(httpFailStreak) + ")");
+          if (httpFailStreak == 10) {
+            WiFi.reconnect();
+          }
+        }
         http.end();
       }
+      client.stop();
     }
+  }
+
+  // Защита от критической фрагментации памяти
+  if (ESP.getFreeHeap() < 25000) {
+    logDebug("[SYS] Low heap (" + String(ESP.getFreeHeap()) + "), restarting...");
+    delay(100);
+    ESP.restart();
   }
 }
